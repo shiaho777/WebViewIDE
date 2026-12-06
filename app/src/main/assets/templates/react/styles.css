@@ -1,0 +1,61 @@
+:root {
+  --bg: #fbfcfd;
+  --card: #ffffff;
+  --line: #e3e8ee;
+  --text: #3a4149;
+  --muted: #6b7480;
+  --brand: #7d94a8;
+}
+
+* { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+
+body {
+  margin: 0; background: var(--bg); color: var(--text);
+  font: 16px/1.55 -apple-system, "PingFang SC", "Noto Sans SC", sans-serif;
+}
+
+main { max-width: 520px; margin: 0 auto; padding: 24px 16px 32px; }
+.mark { color: var(--brand); font-size: 12px; margin: 0 0 6px; letter-spacing: .3px; }
+h1 { margin: 0 0 18px; font-size: 26px; letter-spacing: -.5px; font-weight: 600; }
+
+.entry { display: grid; grid-template-columns: 1fr auto; gap: 8px; margin-bottom: 14px; }
+.entry input {
+  background: var(--card); border: 1px solid var(--line); color: var(--text);
+  border-radius: 12px; padding: 12px; font-size: 15px; min-width: 0;
+}
+.entry input:focus { outline: none; border-color: var(--brand); }
+.entry button {
+  border: 0; border-radius: 12px; padding: 0 20px;
+  background: #e4ebf2; color: #33475b; font-weight: 700; font-size: 15px;
+}
+.entry button:active { transform: scale(.97); }
+
+.filters { display: flex; gap: 8px; margin-bottom: 14px; }
+.filters button {
+  flex: 1; border: 1px solid var(--line); background: var(--card);
+  color: var(--muted); border-radius: 999px; padding: 8px 0; font-size: 13px;
+}
+.filters button.on { border-color: var(--brand); color: var(--brand); }
+
+.list { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; }
+.list li {
+  display: flex; align-items: center; gap: 8px;
+  background: var(--card); border: 1px solid var(--line);
+  border-radius: 12px; padding: 12px 13px;
+}
+.list label { display: flex; align-items: center; gap: 10px; flex: 1; min-width: 0; }
+.list input[type="checkbox"] { width: 20px; height: 20px; accent-color: var(--brand); }
+.list span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.list li.done span { text-decoration: line-through; color: var(--muted); }
+.del { background: transparent; border: 0; color: var(--muted); font-size: 20px; padding: 0 4px; }
+
+.empty { color: var(--muted); font-size: 14px; text-align: center; padding: 22px 0; }
+
+footer {
+  display: flex; justify-content: space-between; align-items: center;
+  margin-top: 18px; color: var(--muted); font-size: 13px;
+}
+.mini {
+  background: transparent; border: 1px solid var(--line); color: var(--muted);
+  border-radius: 999px; padding: 7px 14px; font-size: 12px;
+}

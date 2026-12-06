@@ -1,0 +1,21 @@
+{
+  "name": "webviewide-builder",
+  "private": true,
+  "version": "1.0.0",
+  "description": "npm subset client + esbuild-wasm build pipeline for the WebViewIDE build runtime. Bundle committed to app/src/main/assets/builder/ so the Android build needs no Node.",
+  "type": "module",
+  "scripts": {
+    "build": "node build.mjs",
+    "check": "tsc --noEmit",
+    "test": "node --test test/*.test.mjs"
+  },
+  "dependencies": {
+    "esbuild-wasm": "^0.25.0",
+    "fflate": "^0.8.2"
+  },
+  "devDependencies": {
+    "@vue/compiler-sfc": "3.5.45",
+    "esbuild": "^0.25.0",
+    "typescript": "^5.8.3"
+  }
+}
