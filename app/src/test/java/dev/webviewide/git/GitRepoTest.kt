@@ -13,6 +13,49 @@ class GitRepoTest {
         GitEnv.init(createTempDirectory("git-home").toFile())
     }
 
+    @Test fun branchCreateCheckoutAndFfMerge() {
+        val src = createTempDirectory("git-branch").toFile()
+        try {
+            val repo = GitRepo(src)
+            repo.init()
+            File(src, "a.txt").writeText("base")
+            repo.commit("base")
+            assertEquals(listOf("main"), repo.branches().map { it.name })
+            assertTrue(repo.branches().single().current)
+
+            repo.createBranch("feature")
+            assertEquals(listOf("main", "feature"), repo.branches().map { it.name })
+            repo.checkout("feature")
+            assertTrue(repo.branches().first { it.name == "feature" }.current)
+            File(src, "a.txt").writeText("feature-work")
+            repo.commit("feat")
+
+            // main is behind feature -> ff merge succeeds.
+            repo.checkout("main")
+            assertEquals("base", File(src, "a.txt").readText())
+            val msg = repo.merge("feature")
+            assertTrue(msg.contains("feature"))
+            assertEquals("feature-work", File(src, "a.txt").readText())
+
+            // Diverged merge must fail clearly (no auto-merge).
+            repo.createBranch("other")
+            repo.checkout("other")
+            File(src, "a.txt").writeText("other-work")
+            repo.commit("other")
+            repo.checkout("main")
+            File(src, "a.txt").writeText("main-work")
+            repo.commit("main2")
+            try {
+                repo.merge("other")
+                org.junit.Assert.fail("diverged merge must not succeed")
+            } catch (e: IllegalStateException) {
+                assertTrue(e.message!!.contains("分叉"))
+            }
+        } finally {
+            src.deleteRecursively()
+        }
+    }
+
     @Test fun initStatusCommitRoundTrip() {
         val src = createTempDirectory("git-src").toFile()
         try {
@@ -71,6 +114,41 @@ class GitRepoTest {
         }
     }
 
+    @Test fun logDiffRestoreRoundTrip() {
+        val src = createTempDirectory("git-hist").toFile()
+        try {
+            val repo = GitRepo(src)
+            repo.init()
+            assertTrue(repo.log().isEmpty()) // no commits yet
+            File(src, "a.txt").writeText("v1\n")
+            val h1 = repo.commit("one")
+            File(src, "a.txt").writeText("v2\n")
+            val h2 = repo.commit("two")
+
+            val log = repo.log()
+            assertEquals(listOf(h2, h1), log.map { it.hash })
+            assertEquals("two", log.first().message)
+            assertTrue(log.first().time > 0)
+
+            File(src, "a.txt").writeText("v3\n")
+            val diff = repo.diff("a.txt")
+            assertTrue(diff.contains("-v2"))
+            assertTrue(diff.contains("+v3"))
+            // Untracked file renders as all-added.
+            File(src, "new.txt").writeText("hello\n")
+            assertTrue(repo.diff("new.txt").contains("+hello"))
+            assertEquals("", repo.diff("missing.txt"))
+
+            repo.restore("a.txt")
+            assertEquals("v2\n", File(src, "a.txt").readText())
+            assertTrue(repo.status().none { it.path == "a.txt" })
+            // Restore leaves other files alone.
+            assertEquals("hello\n", File(src, "new.txt").readText())
+        } finally {
+            src.deleteRecursively()
+        }
+    }
+
     @Test fun sessionWiresGitOnIoWithFlush() {
         val session = File("src/main/java/dev/webviewide/ui/IdeSession.kt").readText()
         assertTrue(session.contains("fun gitInit()"))
@@ -87,8 +165,39 @@ class GitRepoTest {
         val screen = File("src/main/java/dev/webviewide/ui/IdeScreen.kt").readText()
         assertTrue(screen.contains("Panel.GIT -> GitSheet("))
         assertTrue(screen.contains("panel = Panel.GIT"))
+        // Same-key AnimatedContent swaps stack old+new editor and blank the
+        // fresh WebView; docEpoch must participate in the contentKey.
+        assertTrue(screen.contains("contentKey = { it?.path + \"#\" + session.docEpoch }"))
         val sheet = File("src/main/java/dev/webviewide/ui/GitSheet.kt").readText()
         assertTrue(sheet.contains("初始化仓库"))
         assertTrue(sheet.contains("提交说明"))
+        assertTrue(sheet.contains("提交历史"))
+        assertTrue(sheet.contains("恢复这个文件？"))
+    }
+
+    @Test fun restoreRemountsEditorAndReloadsPreview() {
+        val session = File("src/main/java/dev/webviewide/ui/IdeSession.kt").readText()
+        val body = session.substringAfter("fun gitRestore(path: String)").substringBefore("fun runPreview")
+        assertTrue(body.contains("flushBlocking()"))
+        assertTrue(body.contains("docEpoch += 1"))
+        assertTrue(body.contains("saver.discardThrough(version)"))
+        assertTrue(body.contains("server.reload"))
+        assertTrue(session.contains("fun showGitDiff(path: String)"))
+    }
+
+    @Test fun branchOpsGuardDirtyWorktreeAndResync() {
+        val session = File("src/main/java/dev/webviewide/ui/IdeSession.kt").readText()
+        assertTrue(session.contains("fun gitCheckout(name: String)"))
+        assertTrue(session.contains("fun gitMerge(name: String)"))
+        assertTrue(session.contains("fun gitCreateBranch(name: String)"))
+        val checkout = session.substringAfter("fun gitCheckout(name: String)").substringBefore("fun gitMerge")
+        assertTrue(checkout.contains("flushBlocking()"))
+        assertTrue(checkout.contains("先提交或恢复后再切换分支"))
+        assertTrue(checkout.contains("resyncAfterWorktreeChange"))
+        val sheet = File("src/main/java/dev/webviewide/ui/GitSheet.kt").readText()
+        assertTrue(sheet.contains("新分支名"))
+        assertTrue(sheet.contains("合并 "))
+        val screen = File("src/main/java/dev/webviewide/ui/IdeScreen.kt").readText()
+        assertTrue(screen.contains("onBranchCheckout = session::gitCheckout"))
     }
 }

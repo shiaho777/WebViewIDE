@@ -22,6 +22,7 @@ import dev.webviewide.build.KeystoreException
 import dev.webviewide.build.KeystoreManager
 import dev.webviewide.build.Orientation
 import dev.webviewide.build.SignMode
+import dev.webviewide.git.CredentialStore
 import dev.webviewide.git.GitEnv
 import dev.webviewide.git.GitRepo
 import dev.webviewide.project.DocumentImport
@@ -76,6 +77,17 @@ class IdeSession(
     var gitReady by mutableStateOf(false)
     var gitChanges by mutableStateOf(listOf<GitRepo.Change>())
     var gitBusy by mutableStateOf(false)
+    var gitLog by mutableStateOf(listOf<GitRepo.CommitInfo>())
+    /** path to unified diff text while the diff viewer is open. */
+    var gitDiff by mutableStateOf<Pair<String, String>?>(null)
+    var gitCredHosts by mutableStateOf(listOf<String>())
+    var gitRemote by mutableStateOf<String?>(null)
+    var gitBranches by mutableStateOf(listOf<GitRepo.BranchInfo>())
+    private val credentials = CredentialStore(
+        File(app.filesDir, "git"),
+        seal = { KeystoreManager.wrap(it) },
+        unseal = { KeystoreManager.unwrap(it) },
+    )
 
     fun requestProjectExport() {
         projectExportRequested = true
@@ -230,6 +242,95 @@ class IdeSession(
         }
     }
 
+    fun gitClone(url: String, name: String) {
+        if (url.isBlank()) {
+            status = "先填仓库地址"
+            return
+        }
+        flushBlocking()
+        gitBusy = true
+        status = "正在克隆，大仓库会慢一些…"
+        scope.launch {
+            val outcome = withContext(Dispatchers.IO) {
+                runCatching {
+                    val host = CredentialStore.normalizeHost(url.substringAfter("://", url))
+                    val provider = GitRepo.provider(credentials.get(host))
+                    ProjectStore.cloneProject(app, url.trim(), name, provider)
+                }
+            }
+            gitBusy = false
+            outcome.fold(
+                onSuccess = { created ->
+                    show(created)
+                    status = "已克隆 ${created.name}"
+                },
+                onFailure = { status = it.message ?: "克隆失败" },
+            )
+        }
+    }
+
+    fun gitSetRemote(url: String) {
+        val open = project ?: return
+        if (url.isBlank()) {
+            status = "先填仓库地址"
+            return
+        }
+        gitBusy = true
+        scope.launch {
+            val outcome = withContext(Dispatchers.IO) {
+                runCatching { GitRepo(open.srcDir).setRemote(url.trim()) }
+            }
+            gitBusy = false
+            outcome.fold(
+                onSuccess = {
+                    gitRemote = url.trim()
+                    status = "远程地址已设置"
+                },
+                onFailure = { status = it.message ?: "设置远程失败" },
+            )
+        }
+    }
+
+    fun gitPush() = gitRemoteOp("推送") { repo, provider -> repo.push(provider) }
+
+    fun gitPull() = gitRemoteOp("拉取") { repo, provider -> repo.pull(provider) }
+
+    private fun gitRemoteOp(label: String, op: (GitRepo, org.eclipse.jgit.transport.CredentialsProvider?) -> String) {
+        val open = project ?: return
+        flushBlocking()
+        gitBusy = true
+        status = "正在$label…"
+        scope.launch {
+            val outcome = withContext(Dispatchers.IO) {
+                runCatching {
+                    GitEnv.init(app.filesDir)
+                    val repo = GitRepo(open.srcDir)
+                    val url = repo.remoteUrl() ?: error("先设置远程地址")
+                    val host = CredentialStore.normalizeHost(url.substringAfter("://", url))
+                    op(repo, GitRepo.provider(credentials.get(host)))
+                }
+            }
+            gitBusy = false
+            outcome.fold(
+                onSuccess = { msg ->
+                    status = msg
+                    refreshGit()
+                    if (label == "拉取") {
+                        current?.let { file ->
+                            draft = readFile(file)
+                            saver.discardThrough(version)
+                            saver.noteDiskState(file)
+                            docEpoch += 1
+                        }
+                        reloadKey += 1
+                        scope.launch(Dispatchers.IO) { server.reload() }
+                    }
+                },
+                onFailure = { status = it.message ?: "$label 失败" },
+            )
+        }
+    }
+
     fun importFile(uri: Uri) {
         flushBlocking()
         busy = true
@@ -341,6 +442,12 @@ class IdeSession(
         }
     }
 
+    fun onTypecheckFinished(ok: Boolean, summary: String) {
+        buildRunning = false
+        appendBuildLog(summary)
+        status = summary
+    }
+
     private fun scheduleSave() {
         saveJob?.cancel()
         saveJob = scope.launch {
@@ -404,6 +511,8 @@ class IdeSession(
         val open = project ?: run {
             gitReady = false
             gitChanges = emptyList()
+            gitRemote = null
+            gitBranches = emptyList()
             return
         }
         scope.launch {
@@ -411,15 +520,74 @@ class IdeSession(
                 runCatching {
                     GitEnv.init(app.filesDir)
                     val repo = GitRepo(open.srcDir)
-                    repo.exists() to if (repo.exists()) repo.status() else emptyList()
+                    if (repo.exists()) listOf<Any?>(true, repo.status(), repo.log(), repo.remoteUrl(), repo.branches())
+                    else listOf<Any?>(false, emptyList<GitRepo.Change>(), emptyList<GitRepo.CommitInfo>(), null, emptyList<GitRepo.BranchInfo>())
                 }
             }
             outcome.fold(
-                onSuccess = { (ready, changes) ->
-                    gitReady = ready
-                    gitChanges = changes
+                onSuccess = { values ->
+                    gitReady = values[0] as Boolean
+                    @Suppress("UNCHECKED_CAST")
+                    gitChanges = values[1] as List<GitRepo.Change>
+                    @Suppress("UNCHECKED_CAST")
+                    gitLog = values[2] as List<GitRepo.CommitInfo>
+                    gitRemote = values[3] as String?
+                    @Suppress("UNCHECKED_CAST")
+                    gitBranches = values[4] as List<GitRepo.BranchInfo>
                 },
                 onFailure = { status = it.message ?: "读 Git 状态失败" },
+            )
+        }
+    }
+
+    /** Opens the diff viewer for one changed path. */
+    fun showGitDiff(path: String) {
+        val open = project ?: return
+        scope.launch {
+            val outcome = withContext(Dispatchers.IO) {
+                runCatching {
+                    GitEnv.init(app.filesDir)
+                    GitRepo(open.srcDir).diff(path)
+                }
+            }
+            outcome.fold(
+                onSuccess = { gitDiff = path to it.ifBlank { "这个文件没有可显示的差异" } },
+                onFailure = { status = it.message ?: "读差异失败" },
+            )
+        }
+    }
+
+    /** Restores one file to HEAD, remounts the editor and hot-reloads the preview. */
+    fun gitRestore(path: String) {
+        val open = project ?: return
+        val target = File(open.srcDir, path)
+        if (current == target) flushBlocking()
+        gitBusy = true
+        scope.launch {
+            val outcome = withContext(Dispatchers.IO) {
+                runCatching {
+                    GitEnv.init(app.filesDir)
+                    GitRepo(open.srcDir).restore(path)
+                }
+            }
+            gitBusy = false
+            outcome.fold(
+                onSuccess = {
+                    if (current == target) {
+                        draft = readFile(target)
+                        saver.discardThrough(version)
+                        saver.noteDiskState(target)
+                        docEpoch += 1
+                        if (open.liveReload) {
+                            val rel = runCatching { target.toRelativeString(open.serveDir).replace(File.separatorChar, '/') }
+                                .getOrDefault("")
+                            scope.launch(Dispatchers.IO) { server.reload(rel, full = true) }
+                        }
+                    }
+                    status = "已恢复 $path 到最近一次提交"
+                    refreshGit()
+                },
+                onFailure = { status = it.message ?: "恢复失败" },
             )
         }
     }
@@ -441,6 +609,94 @@ class IdeSession(
                     refreshGit()
                 },
                 onFailure = { status = it.message ?: "Git 初始化失败" },
+            )
+        }
+    }
+
+    fun gitCreateBranch(name: String) {
+        val open = project ?: return
+        if (name.isBlank()) {
+            status = "先写分支名"
+            return
+        }
+        gitBusy = true
+        scope.launch {
+            val outcome = withContext(Dispatchers.IO) {
+                runCatching { GitRepo(open.srcDir).createBranch(name) }
+            }
+            gitBusy = false
+            outcome.fold(
+                onSuccess = {
+                    status = "已新建分支 $name"
+                    refreshGit()
+                },
+                onFailure = { status = it.message ?: "新建分支失败" },
+            )
+        }
+    }
+
+    /** Reloads the active file after the worktree changed underneath us. */
+    private fun resyncAfterWorktreeChange(open: WebProject) {
+        val file = current
+        if (file != null && file.isFile) {
+            draft = readFile(file)
+            saver.discardThrough(version)
+            saver.noteDiskState(file)
+        } else if (file != null) {
+            // File vanished on the target branch: drop it from tabs.
+            openFiles = openFiles.filter { it != file }
+            current = openFiles.lastOrNull()
+            draft = current?.let { readFile(it) }.orEmpty()
+        }
+        docEpoch += 1
+        treeTick += 1
+        if (open.liveReload) scope.launch(Dispatchers.IO) { server.reload() }
+    }
+
+    fun gitCheckout(name: String) {
+        val open = project ?: return
+        flushBlocking()
+        gitBusy = true
+        scope.launch {
+            val outcome = withContext(Dispatchers.IO) {
+                runCatching {
+                    val repo = GitRepo(open.srcDir)
+                    if (repo.status().isNotEmpty()) error("有未提交的改动，先提交或恢复后再切换分支")
+                    repo.checkout(name)
+                }
+            }
+            gitBusy = false
+            outcome.fold(
+                onSuccess = {
+                    resyncAfterWorktreeChange(open)
+                    status = "已切换到 $name"
+                    refreshGit()
+                },
+                onFailure = { status = it.message ?: "切换分支失败" },
+            )
+        }
+    }
+
+    fun gitMerge(name: String) {
+        val open = project ?: return
+        flushBlocking()
+        gitBusy = true
+        scope.launch {
+            val outcome = withContext(Dispatchers.IO) {
+                runCatching {
+                    val repo = GitRepo(open.srcDir)
+                    if (repo.status().isNotEmpty()) error("有未提交的改动，先提交后再合并")
+                    repo.merge(name)
+                }
+            }
+            gitBusy = false
+            outcome.fold(
+                onSuccess = { msg ->
+                    resyncAfterWorktreeChange(open)
+                    status = msg
+                    refreshGit()
+                },
+                onFailure = { status = it.message ?: "合并失败" },
             )
         }
     }
@@ -468,6 +724,40 @@ class IdeSession(
                 },
                 onFailure = { status = it.message ?: "提交失败" },
             )
+        }
+    }
+
+    fun refreshGitCreds() {
+        scope.launch {
+            gitCredHosts = withContext(Dispatchers.IO) { runCatching { credentials.hosts() }.getOrDefault(emptyList()) }
+        }
+    }
+
+    fun saveGitCred(host: String, user: String, token: String) {
+        val normalized = CredentialStore.normalizeHost(host)
+        if (normalized.isBlank() || user.isBlank() || token.isBlank()) {
+            status = "站点、用户名、令牌都要填"
+            return
+        }
+        scope.launch {
+            val outcome = withContext(Dispatchers.IO) {
+                runCatching { credentials.put(normalized, user.trim(), token.trim()) }
+            }
+            outcome.fold(
+                onSuccess = {
+                    status = "凭据已加密保存"
+                    refreshGitCreds()
+                },
+                onFailure = { status = it.message ?: "保存凭据失败" },
+            )
+        }
+    }
+
+    fun removeGitCred(host: String) {
+        scope.launch {
+            withContext(Dispatchers.IO) { runCatching { credentials.remove(host) } }
+            status = "已删除 $host 的凭据"
+            refreshGitCreds()
         }
     }
 
