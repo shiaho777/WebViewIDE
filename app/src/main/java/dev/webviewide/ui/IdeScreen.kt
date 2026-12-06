@@ -30,6 +30,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.AccountTree
 import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.Archive
 import androidx.compose.material.icons.outlined.AutoFixHigh
@@ -106,7 +107,7 @@ import dev.webviewide.ui.theme.AppMotion
 import java.io.File
 import kotlinx.coroutines.launch
 
-private enum class Panel { PROJECTS, SETTINGS, PACKAGE, ABOUT, HISTORY, BUILD }
+private enum class Panel { PROJECTS, SETTINGS, PACKAGE, ABOUT, HISTORY, BUILD, GIT }
 
 @Composable
 fun rememberIdeSession(): IdeSession {
@@ -312,6 +313,14 @@ fun IdeScreen() {
                                         panel = Panel.BUILD
                                     },
                                 )
+                                DropdownMenuItem(
+                                    text = { Text("Git") },
+                                    leadingIcon = { Icon(Icons.Outlined.AccountTree, contentDescription = null) },
+                                    onClick = {
+                                        menu = false
+                                        panel = Panel.GIT
+                                    },
+                                )
                                 }
                                 HorizontalDivider(Modifier.padding(vertical = 4.dp))
                                 DropdownMenuItem(
@@ -365,6 +374,7 @@ fun IdeScreen() {
                         WelcomeScreen(
                             onPickTemplate = { id -> session.create(id, Templates.byId(id)?.name ?: "未命名") },
                             onCreateBlank = { session.create("blank", "我的网页") },
+                            onClone = { panel = Panel.PROJECTS },
                         )
                     }
                     return@Crossfade
@@ -397,7 +407,10 @@ fun IdeScreen() {
                                     AnimatedContent(
                                         modifier = Modifier.weight(1f),
                                         targetState = session.current,
-                                        contentKey = { it?.path },
+                                        // docEpoch must change the contentKey too: same-key content
+                                        // swaps stack old+new editor in one slot and the fresh WebView
+                                        // measures 0x0 (blank editor after rollback/restore).
+                                        contentKey = { it?.path + "#" + session.docEpoch },
                                         transitionSpec = {
                                             (
                                                 fadeIn(animationSpec = AppMotion.effects()) +
@@ -493,6 +506,7 @@ fun IdeScreen() {
             hasPackageJson = project?.srcDir?.let { java.io.File(it, "package.json").isFile } ?: false,
             onRunning = { session.buildRunning = true },
             onStartBuild = { buildCtl.startBuild(2) },
+            onStartTypecheck = { buildCtl.startTypecheck(3) },
             onDismiss = { panel = null },
         )
         Panel.HISTORY -> HistorySheet(
@@ -502,6 +516,32 @@ fun IdeScreen() {
                 session.rollback(ts)
                 panel = null
             },
+            onDismiss = { panel = null },
+        )
+        Panel.GIT -> GitSheet(
+            ready = session.gitReady,
+            changes = session.gitChanges,
+            commits = session.gitLog,
+            busy = session.gitBusy,
+            diff = session.gitDiff,
+            onInit = session::gitInit,
+            onRefresh = session::refreshGit,
+            onCommit = session::gitCommit,
+            onDiff = session::showGitDiff,
+            onDiffClose = { session.gitDiff = null },
+            onRestore = session::gitRestore,
+            credHosts = session.gitCredHosts,
+            onCredRefresh = session::refreshGitCreds,
+            onCredSave = session::saveGitCred,
+            onCredRemove = session::removeGitCred,
+            remote = session.gitRemote,
+            onSetRemote = session::gitSetRemote,
+            onPush = session::gitPush,
+            onPull = session::gitPull,
+            branches = session.gitBranches,
+            onBranchCreate = session::gitCreateBranch,
+            onBranchCheckout = session::gitCheckout,
+            onBranchMerge = session::gitMerge,
             onDismiss = { panel = null },
         )
         Panel.PACKAGE -> project?.let { open ->
